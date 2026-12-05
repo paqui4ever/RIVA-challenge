@@ -4,30 +4,57 @@
   "n_test_images": 66,
   "concept_blocks": [
     {
+      "block_id": 548,
+      "description": "C548: NILM (\u0394m=+1.23, AUROC=0.88)",
+      "erank": 2.3853213787078857,
+      "matched_1d_sae": "OMPSAE",
+      "matched_1d_atom": 763,
+      "projection_norm": 0.6825401186943054,
+      "n_crops": 10
+    },
+    {
+      "block_id": 597,
+      "description": "C597: SCC (\u0394m=+1.13, AUROC=0.88)",
+      "erank": 2.2116312980651855,
+      "matched_1d_sae": "OMPSAE",
+      "matched_1d_atom": 1212,
+      "projection_norm": 0.7633413076400757,
+      "n_crops": 10
+    },
+    {
+      "block_id": 774,
+      "description": "C774: SCC (\u0394m=+0.66, AUROC=0.90)",
+      "erank": 2.330528736114502,
+      "matched_1d_sae": "OMPSAE",
+      "matched_1d_atom": 12868,
+      "projection_norm": 0.6573948860168457,
+      "n_crops": 10
+    },
+    {
       "block_id": 419,
-      "description": "Dysplasia Progression Trajectory",
-      "erank": 2.585393190383911,
+      "description": "C419: INFL (\u0394m=+0.47, AUROC=0.58)",
+      "erank": 2.9055168628692627,
       "matched_1d_sae": "OMPSAE",
-      "matched_1d_atom": 1417,
-      "projection_norm": 0.7371926307678223,
+      "matched_1d_atom": 2134,
+      "projection_norm": 0.8926683664321899,
       "n_crops": 10
     },
     {
-      "block_id": 265,
-      "description": "SCC-Selective Manifold (2.9x sel, Cell/BG=15.0x)",
-      "erank": 2.325464963912964,
+      "block_id": 806,
+      "description": "C806: ENDOCERVICAL (\u0394m=+0.57, AUROC=0.73)",
+      "erank": 2.760946035385132,
       "matched_1d_sae": "OMPSAE",
-      "matched_1d_atom": 116,
-      "projection_norm": 0.5596633553504944,
+      "matched_1d_atom": 12041,
+      "projection_norm": 0.6431174278259277,
       "n_crops": 10
     },
     {
-      "block_id": 881,
-      "description": "INFL-Selective Manifold (1.6x sel, Cell/BG=651.8x)",
-      "erank": 2.5128302574157715,
+      "block_id": 346,
+      "description": "C346: NILM (\u0394m=+1.44, AUROC=0.89)",
+      "erank": 1.7971751689910889,
       "matched_1d_sae": "OMPSAE",
-      "matched_1d_atom": 986,
-      "projection_norm": 0.4388665556907654,
+      "matched_1d_atom": 166,
+      "projection_norm": 0.714445173740387,
       "n_crops": 10
     }
   ]
