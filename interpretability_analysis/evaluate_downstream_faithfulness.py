@@ -58,6 +58,7 @@ if current_dir not in sys.path:
 
 from models.sam3_rcnn_v2 import build_sam3_fasterrcnn, sam3_resize_longest_side_and_pad_square
 from train_saes import get_data_splits
+from common_utils import infer_ratopk_points_from_state_dict, infer_sae_dims_from_state_dict
 from overcomplete import TopKSAE
 from custom_saes import (
     RATopKSAE,
@@ -158,13 +159,33 @@ def build_and_load_sae_model(
     k: int = 16,
     block_size: int = 4
 ) -> Tuple[Optional[nn.Module], bool]:
-    """Instantiates SAE/BSF model and loads trained checkpoint if present."""
+    """Instantiates SAE/BSF model and loads trained checkpoint if present (auto-inferring dims)."""
     if sae_type == "Zero-Ablation":
         return None, False
 
-    hidden_dim = int(input_dim * expansion_factor)
-    n_groups = max(1, hidden_dim // block_size)
     is_bsf = sae_type in ("VanillaBSF", "GrassmannianBSF")
+
+    # Checkpoint lookup first so dimensions can be inferred from saved weights
+    ckpt_candidates = [
+        os.path.join(checkpoint_dir, f"{sae_type}_sae.pt"),
+        os.path.join(checkpoint_dir, f"{sae_type}.pt"),
+    ]
+    loaded_ckpt = None
+    st = None
+    for ckpt in ckpt_candidates:
+        if os.path.exists(ckpt):
+            loaded_ckpt = ckpt
+            st = torch.load(ckpt, map_location=device, weights_only=False)
+            break
+
+    if st is not None:
+        hidden_dim, n_groups = infer_sae_dims_from_state_dict(
+            sae_type, st, input_dim=input_dim, block_size=block_size,
+            default_expansion_factor=expansion_factor
+        )
+    else:
+        hidden_dim = int(input_dim * expansion_factor)
+        n_groups = max(1, hidden_dim // block_size)
 
     loaded_points = None
     if sae_type == "RATopKSAE":
@@ -175,11 +196,15 @@ def build_and_load_sae_model(
                 loaded_points = torch.randn(1024, input_dim, device=device)
         else:
             loaded_points = torch.randn(1024, input_dim, device=device)
+        loaded_points = infer_ratopk_points_from_state_dict(st, loaded_points).to(device)
         loaded_points = torch.nn.functional.normalize(loaded_points.float(), p=2, dim=-1)
 
+    use_mult = bool(st is not None and "dictionary.multiplier" in st)
     sae_constructors = {
         "TopKSAE": lambda: TopKSAE(input_dim, hidden_dim, top_k=k),
-        "RATopKSAE": lambda: RATopKSAE(input_dim, hidden_dim, points=loaded_points.to(device), top_k=k),
+        "RATopKSAE": lambda: RATopKSAE(
+            input_dim, hidden_dim, points=loaded_points.to(device), top_k=k, use_multiplier=use_mult
+        ),
         "MPSAE": lambda: MPSAE(input_dim, hidden_dim, k=k),
         "OMPSAE": lambda: OMPSAE(input_dim, hidden_dim, k=k),
         "VanillaBSF": lambda: VanillaBSF(input_dim, n_groups=n_groups, group_size=block_size, l0=k),
@@ -191,22 +216,10 @@ def build_and_load_sae_model(
 
     model = sae_constructors[sae_type]()
 
-    # Checkpoint lookup
-    ckpt_candidates = [
-        os.path.join(checkpoint_dir, f"{sae_type}_sae.pt"),
-        os.path.join(checkpoint_dir, f"{sae_type}.pt"),
-    ]
-
-    loaded = False
-    for ckpt in ckpt_candidates:
-        if os.path.exists(ckpt):
-            print(f"[INFO] Found {sae_type} checkpoint: {ckpt}. Loading...")
-            st = torch.load(ckpt, map_location=device, weights_only=False)
-            model.load_state_dict(st, strict=False)
-            loaded = True
-            break
-
-    if not loaded:
+    if st is not None:
+        print(f"[INFO] Found {sae_type} checkpoint: {loaded_ckpt} (hidden_dim={hidden_dim}, n_groups={n_groups}). Loading...")
+        model.load_state_dict(st, strict=False)
+    else:
         print(f"[WARNING] Checkpoint for {sae_type} not found in {checkpoint_dir}. Using initialized SAE.")
 
     model.to(device)
@@ -605,9 +618,11 @@ def evaluate_downstream_faithfulness(
         print(f"STEP 2: Evaluating Downstream Faithfulness for: {model_name}")
         print("-"*70)
 
-        # Track FPN R^2 statistics
+        # Track exact global R^2 statistics across all batches in float64
         total_sq_err = 0.0
-        total_sq_var = 0.0
+        sum_x: Optional[torch.Tensor] = None
+        sum_x2: Optional[torch.Tensor] = None
+        n_tokens = 0
 
         # Define intervention hook based on target_layer
         if target_layer == "box_head":
@@ -620,11 +635,18 @@ def evaluate_downstream_faithfulness(
                         with torch.no_grad():
                             _, _, x_hat_flat = sae_m(feat_flat)
 
-                    nonlocal total_sq_err, total_sq_var
-                    err = feat_flat - x_hat_flat
-                    total_sq_err += float(torch.sum(err ** 2).item())
-                    f_mean = feat_flat.mean(dim=0, keepdim=True)
-                    total_sq_var += float(torch.sum((feat_flat - f_mean) ** 2).item())
+                    nonlocal total_sq_err, sum_x, sum_x2, n_tokens
+                    if feat_flat.numel() > 0:
+                        f64 = feat_flat.detach().to(dtype=torch.float64, device="cpu")
+                        err64 = (feat_flat - x_hat_flat).detach().to(dtype=torch.float64, device="cpu")
+                        total_sq_err += float((err64 ** 2).sum().item())
+                        if sum_x is None:
+                            sum_x = f64.sum(dim=0)
+                            sum_x2 = (f64 ** 2).sum(dim=0)
+                        else:
+                            sum_x += f64.sum(dim=0)
+                            sum_x2 += (f64 ** 2).sum(dim=0)
+                        n_tokens += f64.shape[0]
 
                     return x_hat_flat
                 return hook_fn
@@ -643,11 +665,18 @@ def evaluate_downstream_faithfulness(
                         with torch.no_grad():
                             _, _, x_hat_flat = sae_m(feat_flat)
 
-                    nonlocal total_sq_err, total_sq_var
-                    err = feat_flat - x_hat_flat
-                    total_sq_err += float(torch.sum(err ** 2).item())
-                    f_mean = feat_flat.mean(dim=0, keepdim=True)
-                    total_sq_var += float(torch.sum((feat_flat - f_mean) ** 2).item())
+                    nonlocal total_sq_err, sum_x, sum_x2, n_tokens
+                    if feat_flat.numel() > 0:
+                        f64 = feat_flat.detach().to(dtype=torch.float64, device="cpu")
+                        err64 = (feat_flat - x_hat_flat).detach().to(dtype=torch.float64, device="cpu")
+                        total_sq_err += float((err64 ** 2).sum().item())
+                        if sum_x is None:
+                            sum_x = f64.sum(dim=0)
+                            sum_x2 = (f64 ** 2).sum(dim=0)
+                        else:
+                            sum_x += f64.sum(dim=0)
+                            sum_x2 += (f64 ** 2).sum(dim=0)
+                        n_tokens += f64.shape[0]
 
                     x_hat = x_hat_flat.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
 
@@ -721,13 +750,18 @@ def evaluate_downstream_faithfulness(
         else:
             score_corr = 0.0
 
+        if sum_x is not None and n_tokens > 0:
+            total_sq_var = float((sum_x2 - (sum_x ** 2) / float(n_tokens)).sum().item())
+        else:
+            total_sq_var = 0.0
         r2_fpn = 1.0 - (total_sq_err / max(1e-8, total_sq_var))
 
+        layer_label = "Box Head (1024-D)" if target_layer == "box_head" else f"FPN Level '{fpn_level}'"
         print(f"[{model_name}] Results:")
         print(f"  F1 Box Retention:     {f1 * 100.0:.2f}% (Recall: {recall * 100.0:.2f}%, Prec: {precision * 100.0:.2f}%)")
         print(f"  Class Agreement:      {class_agreement:.2f}% ({total_class_agreed}/{total_matched} matched boxes)")
         print(f"  Score Correlation:    r = {score_corr:.4f}")
-        print(f"  FPN Level '{fpn_level}' R^2:      {r2_fpn:.4f}")
+        print(f"  {layer_label} R^2:  {r2_fpn:.4f}")
 
         results.append({
             "model": model_name,
@@ -984,8 +1018,8 @@ if __name__ == "__main__":
         description="Downstream Faster R-CNN Detection & Classification Faithfulness Evaluation."
     )
     parser.add_argument(
-        "--target_layer", type=str, default="fpn", choices=["fpn", "box_head"],
-        help="Target architecture layer for downstream faithfulness (default: 'fpn')."
+        "--target_layer", type=str, default="box_head", choices=["fpn", "box_head"],
+        help="Target architecture layer for downstream faithfulness (default: 'box_head')."
     )
     parser.add_argument(
         "--sae_types", nargs="+",

@@ -23,6 +23,11 @@ if current_dir not in sys.path:
 
 from models.sam3_rcnn_v2 import build_sam3_fasterrcnn
 from train_saes import get_data_splits, ImagePathDataset, extract_box_head_spatial_grid
+from common_utils import (
+    infer_ratopk_points_from_state_dict,
+    infer_sae_dims_from_state_dict,
+    normalize_for_sam3_backbone,
+)
 from overcomplete import TopKSAE
 from custom_saes import (
     RATopKSAE,
@@ -80,7 +85,7 @@ def find_annotations_file(annotations_file, dataset_dir):
     return None
 
 
-def extract_features_and_proxies(sam3_model, sae_model, dataloader, device, target_layer="fpn"):
+def extract_features_and_proxies(sam3_model, sae_model, dataloader, device, target_layer="fpn", fpn_level="0"):
     """
     Extracts SAM3 FPN features, SAE block coordinates / norms, foreground masks,
     and continuous cytological proxies for every token patch across the dataset.
@@ -93,7 +98,7 @@ def extract_features_and_proxies(sam3_model, sae_model, dataloader, device, targ
     activations = {}
     if target_layer == "fpn":
         def hook_fn(module, input, output):
-            activations["1"] = output["1"].detach()
+            activations[fpn_level] = output[fpn_level].detach()
         handle = sam3_model.backbone.register_forward_hook(hook_fn)
     else:
         handle = None
@@ -128,8 +133,8 @@ def extract_features_and_proxies(sam3_model, sae_model, dataloader, device, targ
             if target_layer == "box_head":
                 feat = extract_box_head_spatial_grid(sam3_model, batch_dev, grid_size=28)
             else:
-                _ = sam3_model.backbone(batch_dev)
-                feat = activations["1"]
+                _ = sam3_model.backbone(normalize_for_sam3_backbone(sam3_model, batch_dev))
+                feat = activations[fpn_level]
             B, C, H_feat, W_feat = feat.shape
             P = H_feat * W_feat
 
@@ -528,6 +533,8 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze continuous morphological manifolds and 4D subspaces in BSFs.")
     parser.add_argument("--target_layer", type=str, default="fpn", choices=["fpn", "box_head"],
                         help="Target architecture layer for manifold analysis (default: 'fpn').")
+    parser.add_argument("--fpn_level", type=str, default="0", choices=["0", "1", "2", "3"],
+                        help="Target FPN level when --target_layer fpn (default: '0').")
     parser.add_argument("--checkpoint_dir", type=str, default="",
                         help="Directory containing trained SAE checkpoints.")
     parser.add_argument("--sae_type", type=str, default="GrassmannianBSF",
@@ -642,8 +649,19 @@ def main():
         checkpoint_dir = args.checkpoint_dir if args.checkpoint_dir else "./interpretability_analysis/checkpoints"
         feat_path_default = "./interpretability_analysis/features/train_features.pt"
 
-    # 3. Instantiate and load SAE
-    hidden_dim = int(input_dim * args.expansion_factor)
+    # 3. Instantiate and load SAE (auto-inferring dims from checkpoint)
+    checkpoint_path = args.checkpoint if args.checkpoint else os.path.join(checkpoint_dir, f"{args.sae_type}_sae.pt")
+    state_dict = None
+    if os.path.exists(checkpoint_path):
+        print(f"Found SAE checkpoint: {checkpoint_path}. Loading...")
+        state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        hidden_dim, n_groups = infer_sae_dims_from_state_dict(
+            args.sae_type, state_dict, input_dim=input_dim, block_size=args.block_size,
+            default_expansion_factor=args.expansion_factor
+        )
+    else:
+        hidden_dim = int(input_dim * args.expansion_factor)
+        n_groups = max(1, hidden_dim // args.block_size)
 
     loaded_points = None
     if args.sae_type == "RATopKSAE":
@@ -662,23 +680,22 @@ def main():
                 loaded_points = feats[::step][:1024].clone()
             else:
                 loaded_points = torch.randn(1024, input_dim, device=device)
+        loaded_points = infer_ratopk_points_from_state_dict(state_dict, loaded_points).to(device)
         loaded_points = F.normalize(loaded_points.float(), p=2, dim=-1)
 
+    use_mult = bool(state_dict is not None and "dictionary.multiplier" in state_dict)
     sae_classes = {
         "TopKSAE": lambda d, h, k: TopKSAE(d, h, top_k=k),
-        "RATopKSAE": lambda d, h, k: RATopKSAE(d, h, points=loaded_points.to(device), top_k=k),
+        "RATopKSAE": lambda d, h, k: RATopKSAE(d, h, points=loaded_points.to(device), top_k=k, use_multiplier=use_mult),
         "MPSAE": lambda d, h, k: MPSAE(d, h, k=k),
         "OMPSAE": lambda d, h, k: OMPSAE(d, h, k=k),
-        "VanillaBSF": lambda d, h, k: VanillaBSF(d, n_groups=max(1, h // args.block_size), group_size=args.block_size, l0=k),
-        "GrassmannianBSF": lambda d, h, k: GrassmannianBSF(d, n_groups=max(1, h // args.block_size), group_size=args.block_size, l0=k),
+        "VanillaBSF": lambda d, h, k: VanillaBSF(d, n_groups=n_groups, group_size=args.block_size, l0=k),
+        "GrassmannianBSF": lambda d, h, k: GrassmannianBSF(d, n_groups=n_groups, group_size=args.block_size, l0=k),
     }
 
     sae_model = sae_classes[args.sae_type](input_dim, hidden_dim, args.k)
-    checkpoint_path = args.checkpoint if args.checkpoint else os.path.join(checkpoint_dir, f"{args.sae_type}_sae.pt")
-    if os.path.exists(checkpoint_path):
-        print(f"Found SAE checkpoint: {checkpoint_path}. Loading...")
-        state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        sae_model.load_state_dict(state_dict)
+    if state_dict is not None:
+        sae_model.load_state_dict(state_dict, strict=False)
     else:
         print(f"Warning: Checkpoint not found at {checkpoint_path}. Using initialized SAE.")
 
@@ -686,7 +703,9 @@ def main():
     sae_model.eval()
 
     # 4. Feature and proxy extraction
-    data = extract_features_and_proxies(sam3_model, sae_model, dataloader, device, target_layer=target_layer)
+    data = extract_features_and_proxies(
+        sam3_model, sae_model, dataloader, device, target_layer=target_layer, fpn_level=args.fpn_level
+    )
 
     # 5. Concept ranking and CSV export
     df_ranked = rank_and_save_concepts(data, args.sae_type, args.save_dir)

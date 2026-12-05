@@ -54,6 +54,10 @@ from models.sam3_rcnn_v2 import (
     sam3_resize_longest_side_and_pad_square,
 )
 from interpretability_analysis.train_saes import get_data_splits, ImagePathDataset, extract_box_head_spatial_grid
+from interpretability_analysis.common_utils import (
+    infer_sae_dims_from_state_dict,
+    normalize_for_sam3_backbone,
+)
 from overcomplete import TopKSAE
 from custom_saes import (
     RATopKSAE,
@@ -249,17 +253,7 @@ def build_and_load_bsf_model(
     block_size: int = 4,
     target_layer: str = "fpn"
 ) -> Tuple[BSF, int]:
-    """Instantiates GrassmannianBSF or VanillaBSF and loads trained weights."""
-    hidden_dim = int(input_dim * expansion_factor)
-    n_groups = max(1, hidden_dim // block_size)
-
-    if sae_type == "GrassmannianBSF":
-        model = GrassmannianBSF(input_dim, n_groups=n_groups, group_size=block_size, l0=k)
-    elif sae_type == "VanillaBSF":
-        model = VanillaBSF(input_dim, n_groups=n_groups, group_size=block_size, l0=k)
-    else:
-        raise ValueError(f"Unsupported BSF type: {sae_type}. Expected GrassmannianBSF or VanillaBSF.")
-
+    """Instantiates GrassmannianBSF or VanillaBSF and loads trained weights (auto-inferring dims)."""
     ckpt = checkpoint_path
     if not ckpt:
         ckpt_dir = "./interpretability_analysis/checkpoints_box_head" if target_layer == "box_head" else "./interpretability_analysis/checkpoints"
@@ -272,9 +266,26 @@ def build_and_load_bsf_model(
                 ckpt = c
                 break
 
+    st = None
     if ckpt and os.path.exists(ckpt):
         print(f"[INFO] Loading BSF checkpoint from: {ckpt}")
         st = torch.load(ckpt, map_location=device, weights_only=False)
+        hidden_dim, n_groups = infer_sae_dims_from_state_dict(
+            sae_type, st, input_dim=input_dim, block_size=block_size,
+            default_expansion_factor=expansion_factor
+        )
+    else:
+        hidden_dim = int(input_dim * expansion_factor)
+        n_groups = max(1, hidden_dim // block_size)
+
+    if sae_type == "GrassmannianBSF":
+        model = GrassmannianBSF(input_dim, n_groups=n_groups, group_size=block_size, l0=k)
+    elif sae_type == "VanillaBSF":
+        model = VanillaBSF(input_dim, n_groups=n_groups, group_size=block_size, l0=k)
+    else:
+        raise ValueError(f"Unsupported BSF type: {sae_type}. Expected GrassmannianBSF or VanillaBSF.")
+
+    if st is not None:
         model.load_state_dict(st, strict=False)
     else:
         print(f"[WARNING] BSF checkpoint '{ckpt}' not found. Using initialized model.")
@@ -293,9 +304,7 @@ def load_directional_sae_dictionary(
     k: int = 16,
     target_layer: str = "fpn"
 ) -> Tuple[np.ndarray, str]:
-    """Loads 1D SAE dictionary W_1D (1024, 256) normalized to unit L2 norm."""
-    hidden_dim = int(input_dim * expansion_factor)
-
+    """Loads 1D SAE dictionary W_1D (hidden_dim, input_dim) normalized to unit L2 norm (auto-inferring dims)."""
     resolved_ckpt = directional_sae_checkpoint
     if not resolved_ckpt or not os.path.exists(resolved_ckpt):
         ckpt_dir = "./interpretability_analysis/checkpoints_box_head" if target_layer == "box_head" else "./interpretability_analysis/checkpoints"
@@ -321,6 +330,16 @@ def load_directional_sae_dictionary(
         elif "mp" in fname:
             resolved_type = "MPSAE"
 
+    st = None
+    if resolved_ckpt and os.path.exists(resolved_ckpt):
+        st = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
+        hidden_dim, _ = infer_sae_dims_from_state_dict(
+            resolved_type, st, input_dim=input_dim, block_size=1,
+            default_expansion_factor=expansion_factor
+        )
+    else:
+        hidden_dim = int(input_dim * expansion_factor)
+
     # Instantiate model
     if resolved_type == "TopKSAE":
         model = TopKSAE(input_dim, hidden_dim, top_k=k)
@@ -331,9 +350,8 @@ def load_directional_sae_dictionary(
     else:
         model = TopKSAE(input_dim, hidden_dim, top_k=k)
 
-    if resolved_ckpt and os.path.exists(resolved_ckpt):
-        print(f"[INFO] Loading directional 1D SAE from: {resolved_ckpt} ({resolved_type})")
-        st = torch.load(resolved_ckpt, map_location="cpu", weights_only=False)
+    if st is not None:
+        print(f"[INFO] Loading directional 1D SAE from: {resolved_ckpt} ({resolved_type}, hidden_dim={hidden_dim})")
         model.load_state_dict(st, strict=False)
     else:
         print(f"[WARNING] 1D SAE checkpoint not found. Using initialized {resolved_type} dictionary.")
@@ -412,7 +430,8 @@ def extract_test_features(
     device: torch.device,
     batch_size: int = 4,
     target_size: int = 1008,
-    target_layer: str = "fpn"
+    target_layer: str = "fpn",
+    fpn_level: str = "0",
 ) -> Dict:
     """Runs inference across the test dataset to extract FPN feature activations,
     BSF latent block coordinates, foreground token masks, and token coordinates."""
@@ -422,7 +441,7 @@ def extract_test_features(
     activations = {}
     if target_layer == "fpn":
         def hook_fn(module, input, output):
-            activations["1"] = output["1"].detach()
+            activations[fpn_level] = output[fpn_level].detach()
         handle = sam3_model.backbone.register_forward_hook(hook_fn)
     else:
         handle = None
@@ -443,8 +462,8 @@ def extract_test_features(
             if target_layer == "box_head":
                 feat = extract_box_head_spatial_grid(sam3_model, batch_dev, grid_size=28)
             else:
-                _ = sam3_model.backbone(batch_dev)
-                feat = activations["1"]
+                _ = sam3_model.backbone(normalize_for_sam3_backbone(sam3_model, batch_dev))
+                feat = activations[fpn_level]
             B, C, H_feat, W_feat = feat.shape
             P = H_feat * W_feat
 
@@ -969,10 +988,17 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
         df_enrich = pd.read_csv(enrichment_csv)
         for _, row in df_enrich.iterrows():
             cid = int(row["concept_id"])
-            top_cls = str(row.get("top_bethesda_class", "Cell"))
-            max_sel = float(row.get("max_selectivity", 1.0))
-            cbg = float(row.get("cell_vs_bg_ratio", 1.0))
-            descriptions[cid] = f"{top_cls}-Selective Manifold ({max_sel:.1f}x sel, Cell/BG={cbg:.1f}x)"
+            if target_layer == "box_head" and "top_causal_class" in row and "max_margin_grad_contrib" in row:
+                top_causal = str(row["top_causal_class"])
+                margin = float(row["max_margin_grad_contrib"])
+                auroc_col = f"auroc_{top_causal}"
+                auroc_val = float(row[auroc_col]) if auroc_col in row else 0.5
+                descriptions[cid] = f"C{cid}: {top_causal} (Δm={margin:+.2f}, AUROC={auroc_val:.2f})"
+            else:
+                top_cls = str(row.get("top_bethesda_class", "Cell"))
+                max_sel = float(row.get("max_selectivity", 1.0))
+                cbg = float(row.get("cell_vs_bg_ratio", 1.0))
+                descriptions[cid] = f"{top_cls}-Selective Manifold ({max_sel:.1f}x sel, Cell/BG={cbg:.1f}x)"
 
     if requested_concept_ids is not None and len(requested_concept_ids) > 0:
         final_ids = requested_concept_ids
@@ -1002,13 +1028,21 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
                         return cid
                 return None
 
-            # 1. Top block by cell_vs_bg_ratio * (1 + abs(mean_act_HIGH_GRADE - mean_act_NORMAL)) (Dysplasia Progression)
-            if "cell_vs_bg_ratio" in df_act.columns and "mean_act_HIGH_GRADE" in df_act.columns and "mean_act_NORMAL" in df_act.columns:
+            # 1. Top block by causal dysplasia margin or cell enrichment * dysplasia gap
+            if target_layer == "box_head" and "max_margin_grad_contrib" in df_act.columns:
+                c1 = pick_top(
+                    df_act, "max_margin_grad_contrib", ascending=False,
+                    extra_filter=lambda df: df["cell_vs_bg_ratio"] > 1.5 if "cell_vs_bg_ratio" in df.columns else None
+                )
+                if c1 is not None:
+                    chosen_ids.append(c1)
+            elif "cell_vs_bg_ratio" in df_act.columns and "mean_act_HIGH_GRADE" in df_act.columns and "mean_act_NORMAL" in df_act.columns:
                 df_act["dysplasia_score"] = df_act["cell_vs_bg_ratio"] * (1.0 + (df_act["mean_act_HIGH_GRADE"] - df_act["mean_act_NORMAL"]).abs())
                 c1 = pick_top(df_act, "dysplasia_score", ascending=False)
                 if c1 is not None:
                     chosen_ids.append(c1)
-                    descriptions[c1] = "Dysplasia Progression Trajectory"
+                    if target_layer == "fpn":
+                        descriptions[c1] = "Dysplasia Progression Trajectory"
 
             # 2. Top block by auroc_HIGH_GRADE (with cell_vs_bg_ratio > 2.0)
             if "auroc_HIGH_GRADE" in df_act.columns:
@@ -1017,8 +1051,11 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
                 if c2 is not None:
                     chosen_ids.append(c2)
 
-            # 3. Top block by selectivity_SCC or selectivity_HSIL (with cell_vs_bg_ratio > 2.0)
-            sort_3 = "selectivity_SCC" if "selectivity_SCC" in df_act.columns else ("selectivity_HSIL" if "selectivity_HSIL" in df_act.columns else None)
+            # 3. Top block by margin_grad_contrib_SCC / selectivity_SCC / HSIL
+            sort_3 = (
+                "margin_grad_contrib_SCC" if (target_layer == "box_head" and "margin_grad_contrib_SCC" in df_act.columns)
+                else ("selectivity_SCC" if "selectivity_SCC" in df_act.columns else ("selectivity_HSIL" if "selectivity_HSIL" in df_act.columns else None))
+            )
             if sort_3:
                 c3 = pick_top(df_act, sort_3, ascending=False,
                               extra_filter=lambda df: df["cell_vs_bg_ratio"] > 2.0 if "cell_vs_bg_ratio" in df.columns else None)
@@ -1031,16 +1068,22 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
                 if c4 is not None:
                     chosen_ids.append(c4)
 
-            # 5. Top block by selectivity_ENDOCERVICAL or selectivity_LSIL (with cell_vs_bg_ratio > 2.0)
-            sort_5 = "selectivity_ENDOCERVICAL" if "selectivity_ENDOCERVICAL" in df_act.columns else ("selectivity_LSIL" if "selectivity_LSIL" in df_act.columns else None)
+            # 5. Top block by ENDOCERVICAL or LSIL
+            sort_5 = (
+                "margin_grad_contrib_ENDOCERVICAL" if (target_layer == "box_head" and "margin_grad_contrib_ENDOCERVICAL" in df_act.columns)
+                else ("selectivity_ENDOCERVICAL" if "selectivity_ENDOCERVICAL" in df_act.columns else ("selectivity_LSIL" if "selectivity_LSIL" in df_act.columns else None))
+            )
             if sort_5:
                 c5 = pick_top(df_act, sort_5, ascending=False,
                               extra_filter=lambda df: df["cell_vs_bg_ratio"] > 2.0 if "cell_vs_bg_ratio" in df.columns else None)
                 if c5 is not None:
                     chosen_ids.append(c5)
 
-            # 6. Top block by selectivity_INFL or selectivity_BG_EXUDATE
-            sort_6 = "selectivity_INFL" if "selectivity_INFL" in df_act.columns else ("selectivity_BG_EXUDATE" if "selectivity_BG_EXUDATE" in df_act.columns else None)
+            # 6. Top block by INFL or BG_EXUDATE
+            sort_6 = (
+                "margin_grad_contrib_INFL" if (target_layer == "box_head" and "margin_grad_contrib_INFL" in df_act.columns)
+                else ("selectivity_INFL" if "selectivity_INFL" in df_act.columns else ("selectivity_BG_EXUDATE" if "selectivity_BG_EXUDATE" in df_act.columns else None))
+            )
             if sort_6:
                 c6 = pick_top(df_act, sort_6, ascending=False)
                 if c6 is not None:
@@ -1048,7 +1091,10 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
 
             # Fill up to 6 if still < 6
             if len(chosen_ids) < 6:
-                fill_col = "cell_vs_bg_ratio" if "cell_vs_bg_ratio" in df_act.columns else "max_selectivity"
+                fill_col = (
+                    "max_margin_grad_contrib" if (target_layer == "box_head" and "max_margin_grad_contrib" in df_act.columns)
+                    else ("cell_vs_bg_ratio" if "cell_vs_bg_ratio" in df_act.columns else "max_selectivity")
+                )
                 for _, r in df_act.sort_values(by=fill_col, ascending=False).iterrows():
                     cid = int(r["concept_id"])
                     if cid not in chosen_ids:
@@ -1068,16 +1114,19 @@ def get_dynamic_concepts_and_descriptions(sae_type: str, requested_concept_ids: 
                     if len(chosen_ids) >= 6:
                         break
 
-        # Ultimate fallback
+        # Ultimate fallback (scope hardcoded FPN-1 IDs strictly to legacy fpn)
         if len(chosen_ids) == 0:
-            chosen_ids = [139, 251, 61, 214, 12, 92]
+            chosen_ids = [139, 251, 61, 214, 12, 92] if target_layer == "fpn" else [0, 1, 2, 3, 4, 5]
 
         final_ids = chosen_ids
 
-    # Ensure fallback descriptions for any chosen ID
+    # Ensure fallback descriptions for any chosen ID (scope hardcoded FPN-1 descriptions strictly to legacy fpn)
     for cid in final_ids:
         if cid not in descriptions or not descriptions[cid]:
-            descriptions[cid] = CONCEPT_DESCRIPTIONS.get(cid, "Learned Concept Manifold")
+            if target_layer == "fpn":
+                descriptions[cid] = CONCEPT_DESCRIPTIONS.get(cid, "Learned Concept Manifold")
+            else:
+                descriptions[cid] = f"C{cid}: Learned Concept Manifold (box_head)"
 
     return final_ids, descriptions
 
@@ -1087,6 +1136,8 @@ def main():
     )
     parser.add_argument("--target_layer", type=str, default="fpn", choices=["fpn", "box_head"],
                         help="Target architecture layer for paper figure 9 (default: 'fpn').")
+    parser.add_argument("--fpn_level", type=str, default="0", choices=["0", "1", "2", "3"],
+                        help="Target FPN level when --target_layer fpn (default: '0').")
     parser.add_argument("--sae_type", type=str, default="GrassmannianBSF",
                         choices=["GrassmannianBSF", "VanillaBSF"],
                         help="Block-Sparse Featurizer architecture")
@@ -1195,7 +1246,8 @@ def main():
         device=device,
         batch_size=args.batch_size,
         target_size=1008,
-        target_layer=target_layer
+        target_layer=target_layer,
+        fpn_level=args.fpn_level,
     )
 
     # 7. Resolve concept blocks and descriptions dynamically
@@ -1228,7 +1280,7 @@ def main():
         processed_blocks.append(block_info)
         summary_records.append({
             "block_id": g,
-            "description": dynamic_descriptions.get(g, CONCEPT_DESCRIPTIONS.get(g, "Biological Concept")),
+            "description": dynamic_descriptions.get(g, CONCEPT_DESCRIPTIONS.get(g, "Biological Concept") if target_layer == "fpn" else f"C{g}: Biological Concept"),
             "erank": block_info["erank"],
             "matched_1d_sae": sae_1d_name,
             "matched_1d_atom": block_info["j_star"],
@@ -1278,7 +1330,7 @@ def main():
             is_combined=False
         )
 
-        desc = dynamic_descriptions.get(g, CONCEPT_DESCRIPTIONS.get(g, ""))
+        desc = dynamic_descriptions.get(g, CONCEPT_DESCRIPTIONS.get(g, "") if target_layer == "fpn" else "")
         desc_str = f" - {desc}" if desc else ""
         fig_single.suptitle(
             f"BSF Manifold Geometry & Cellular Grounding - Block C{g}{desc_str}",

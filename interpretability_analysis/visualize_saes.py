@@ -14,6 +14,11 @@ from models.sam3_rcnn_v2 import build_sam3_fasterrcnn
 
 # Import dataset and splitting utility from the training script
 from interpretability_analysis.train_saes import get_data_splits, ImagePathDataset, extract_box_head_spatial_grid
+from interpretability_analysis.common_utils import (
+    infer_ratopk_points_from_state_dict,
+    infer_sae_dims_from_state_dict,
+    normalize_for_sam3_backbone,
+)
 
 # Import SAE models
 from overcomplete import TopKSAE
@@ -37,7 +42,7 @@ from overcomplete.visualization import (
     contour_top_image
 )
 
-def extract_images_and_heatmaps(sam3_model, sae_model, dataloader, device, target_layer="fpn"):
+def extract_images_and_heatmaps(sam3_model, sae_model, dataloader, device, target_layer="fpn", fpn_level="0"):
     all_images = []
     all_heatmaps = []
     all_z_blocks = []
@@ -46,7 +51,7 @@ def extract_images_and_heatmaps(sam3_model, sae_model, dataloader, device, targe
     activations = {}
     if target_layer == "fpn":
         def hook_fn(module, input, output):
-            activations["1"] = output["1"].detach()
+            activations[fpn_level] = output[fpn_level].detach()
         handle = sam3_model.backbone.register_forward_hook(hook_fn)
     else:
         handle = None
@@ -66,8 +71,8 @@ def extract_images_and_heatmaps(sam3_model, sae_model, dataloader, device, targe
             if target_layer == "box_head":
                 feat = extract_box_head_spatial_grid(sam3_model, batch, grid_size=28)
             else:
-                _ = sam3_model.backbone(batch)
-                feat = activations["1"]
+                _ = sam3_model.backbone(normalize_for_sam3_backbone(sam3_model, batch))
+                feat = activations[fpn_level]
             B, C, H_feat, W_feat = feat.shape
             
             # Flatten spatial dimensions: [B, C, H, W] -> [B*H*W, C]
@@ -144,8 +149,23 @@ def main(args):
         ckpt_dir = "./interpretability_analysis/checkpoints"
         feat_path_default = "./interpretability_analysis/features/train_features.pt"
 
-    hidden_dim = int(input_dim * args.expansion_factor)
-    print(f"SAE Target Layer: {target_layer}, Input Dim: {input_dim}, Hidden Dim: {hidden_dim}")
+    checkpoint_path = args.checkpoint
+    if not checkpoint_path:
+        checkpoint_path = os.path.join(ckpt_dir, f"{args.sae_type}_sae.pt")
+
+    st = None
+    if os.path.exists(checkpoint_path):
+        print(f"Loading SAE checkpoint from {checkpoint_path}")
+        st = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        hidden_dim, n_groups = infer_sae_dims_from_state_dict(
+            args.sae_type, st, input_dim=input_dim, block_size=args.block_size,
+            default_expansion_factor=args.expansion_factor
+        )
+    else:
+        hidden_dim = int(input_dim * args.expansion_factor)
+        n_groups = max(1, hidden_dim // args.block_size)
+
+    print(f"SAE Target Layer: {target_layer}, Input Dim: {input_dim}, Hidden Dim: {hidden_dim}, Groups: {n_groups}")
 
     # Load RATopK anchor points if needed
     loaded_points = None
@@ -166,17 +186,19 @@ def main(args):
             else:
                 print("Warning: Anchor points and train_features not found, falling back to random points")
                 loaded_points = torch.randn(1024, input_dim, device=device)
+        loaded_points = infer_ratopk_points_from_state_dict(st, loaded_points).to(device)
         loaded_points = torch.nn.functional.normalize(loaded_points.float(), p=2, dim=-1)
 
     # 3. Initialize and Load SAE
+    use_mult = bool(st is not None and "dictionary.multiplier" in st)
     sae_classes = {
         "TopKSAE": lambda d, h, k: TopKSAE(d, h, top_k=k),
-        "RATopKSAE": lambda d, h, k: RATopKSAE(d, h, points=loaded_points.to(device), top_k=k),
+        "RATopKSAE": lambda d, h, k: RATopKSAE(d, h, points=loaded_points.to(device), top_k=k, use_multiplier=use_mult),
         "MPSAE": lambda d, h, k: MPSAE(d, h, k=k),
         "OMPSAE": lambda d, h, k: OMPSAE(d, h, k=k),
         # Block-Sparse Featurizers (Goodfire AI: https://github.com/goodfire-ai/block-sparse-featurizer)
-        "VanillaBSF": lambda d, h, k: VanillaBSF(d, n_groups=max(1, h // args.block_size), group_size=args.block_size, l0=k),
-        "GrassmannianBSF": lambda d, h, k: GrassmannianBSF(d, n_groups=max(1, h // args.block_size), group_size=args.block_size, l0=k),
+        "VanillaBSF": lambda d, h, k: VanillaBSF(d, n_groups=n_groups, group_size=args.block_size, l0=k),
+        "GrassmannianBSF": lambda d, h, k: GrassmannianBSF(d, n_groups=n_groups, group_size=args.block_size, l0=k),
     }
 
     if args.sae_type not in sae_classes:
@@ -184,14 +206,9 @@ def main(args):
 
     sae_model = sae_classes[args.sae_type](input_dim, hidden_dim, k=args.k)
     sae_model.to(device)
-    
-    checkpoint_path = args.checkpoint
-    if not checkpoint_path:
-        checkpoint_path = os.path.join(ckpt_dir, f"{args.sae_type}_sae.pt")
-    
-    if os.path.exists(checkpoint_path):
-        print(f"Loading SAE checkpoint from {checkpoint_path}")
-        sae_model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=False))
+
+    if st is not None:
+        sae_model.load_state_dict(st, strict=False)
     else:
         print(f"Warning: SAE checkpoint {checkpoint_path} not found. Using untrained SAE.")
     
@@ -199,7 +216,9 @@ def main(args):
 
     # 4. Extract Images and Heatmaps
     print("Extracting images and computing heatmaps...")
-    images, heatmaps, z_blocks, grid_size = extract_images_and_heatmaps(sam3_model, sae_model, test_loader, device, target_layer=target_layer)
+    images, heatmaps, z_blocks, grid_size = extract_images_and_heatmaps(
+        sam3_model, sae_model, test_loader, device, target_layer=target_layer, fpn_level=args.fpn_level
+    )
     
     print(f"Images tensor shape: {images.shape}")
     print(f"Heatmaps tensor shape: {heatmaps.shape}")
@@ -320,6 +339,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Visualize learned concepts from trained SAEs.")
     parser.add_argument("--target_layer", type=str, default="fpn", choices=["fpn", "box_head"],
                         help="Target architecture layer for visualization (default: 'fpn').")
+    parser.add_argument("--fpn_level", type=str, default="0", choices=["0", "1", "2", "3"],
+                        help="Target FPN level when --target_layer fpn (default: '0').")
     parser.add_argument("--sae_type", type=str, default="TopKSAE", 
                         choices=["TopKSAE", "RATopKSAE", "MPSAE", "OMPSAE", "VanillaBSF", "GrassmannianBSF"], 
                         help="Type of SAE to visualize")
